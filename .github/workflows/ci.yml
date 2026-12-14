@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Unit tests (server, approval gate, grader, stdio transport)
+        run: python -m pytest -q
+      - name: Eval harness self-check (oracle must score 100%)
+        run: python -m evals.run --model oracle --trials 2 --min-pass 1.0
