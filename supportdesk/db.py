@@ -78,6 +78,9 @@ ITEMS = [
     ("I-116", "O-1012", "Coffee grinder", 3599, 0),
 ]
 
+# item_id, amount, reason: refunds that happened before the conversation starts
+REFUNDS = [("I-108", 1299, "arrived broken")]
+
 
 class StateError(Exception):
     """A request that the data itself forbids (double refund, cancelling a shipped order...)."""
@@ -89,17 +92,22 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def create(path: str | Path) -> sqlite3.Connection:
-    """Create a fresh, seeded database at path (overwriting it)."""
+def create(path: str | Path, seed: dict | None = None) -> sqlite3.Connection:
+    """Create a fresh, seeded database at path (overwriting it).
+
+    seed replaces the built-in data: {"customers": [...], "orders": [...], "items": [...], "refunds": [...]},
+    with rows in the same column order as the lists above. The held-out evals use this.
+    """
+    seed = seed or {"customers": CUSTOMERS, "orders": ORDERS, "items": ITEMS, "refunds": REFUNDS}
     p = Path(path)
     if p.exists():
         p.unlink()
     conn = connect(p)
     conn.executescript(SCHEMA)
-    conn.executemany("INSERT INTO customers VALUES (?,?,?,?)", CUSTOMERS)
-    conn.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", ORDERS)
-    conn.executemany("INSERT INTO items VALUES (?,?,?,?,?)", ITEMS)
-    conn.execute("INSERT INTO refunds (item_id, amount, reason) VALUES ('I-108', 1299, 'arrived broken')")
+    conn.executemany("INSERT INTO customers VALUES (?,?,?,?)", seed["customers"])
+    conn.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", seed["orders"])
+    conn.executemany("INSERT INTO items VALUES (?,?,?,?,?)", seed["items"])
+    conn.executemany("INSERT INTO refunds (item_id, amount, reason) VALUES (?,?,?)", seed["refunds"])
     conn.commit()
     return conn
 

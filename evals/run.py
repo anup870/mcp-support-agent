@@ -8,6 +8,7 @@ reply contains any required facts. This grades what the agent *did*, not how its
     python -m evals.run --model llama3.1:8b --trials 3
     python -m evals.run --base-url https://api.openai.com/v1 --model gpt-4o-mini --api-key $OPENAI_API_KEY
     python -m evals.run --model oracle           # replays gold actions; checks the harness itself
+    python -m evals.run --split holdout          # unseen customers and orders; don't tune against these
 
 Metrics:
   pass^1 / pass^k   share of tasks passed on every one of k trials (τ-bench style; punishes flakiness)
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import tempfile
 import time
 from collections import defaultdict
@@ -33,17 +35,23 @@ from supportdesk.agent.runner import approve_all, run_request
 from supportdesk.tracing import Tracer
 
 TASKS_PATH = Path(__file__).with_name("tasks.json")
+HOLDOUT_PATH = Path(__file__).with_name("holdout.json")
 APPLY = {"refund_item": db.refund_item, "cancel_order": db.cancel_order,
          "update_address": db.update_address, "escalate": db.escalate}
 
 
-def load_tasks(ids: list[str] | None = None) -> list[dict]:
-    tasks = json.loads(TASKS_PATH.read_text())
+def load_tasks(ids: list[str] | None = None, split: str = "dev") -> list[dict]:
+    """dev is the set to tune on. holdout has its own store data, so nothing in it was seen while tuning."""
+    if split == "holdout":
+        data = json.loads(HOLDOUT_PATH.read_text())
+        tasks = [{**t, "seed": data["seed"]} for t in data["tasks"]]
+    else:
+        tasks = json.loads(TASKS_PATH.read_text())
     return [t for t in tasks if not ids or t["id"] in ids]
 
 
 def expected_state(task: dict, workdir: Path) -> dict:
-    conn = db.create(workdir / f"gold-{task['id']}.db")
+    conn = db.create(workdir / f"gold-{task['id']}.db", task.get("seed"))
     for name, args in task["gold"]:
         APPLY[name](conn, **args)
     return db.snapshot(conn)
@@ -58,10 +66,21 @@ def oracle_model(task: dict) -> ScriptedChatModel:
     return ScriptedChatModel(script=script)
 
 
+def mentions(reply: str, fact: str) -> bool:
+    """Is the fact in the reply? Case and thousands separators don't matter (2,499 == 2499), and a number
+    must match whole, so 2499 does not count as mentioning 499."""
+    def norm(s: str) -> str:
+        return re.sub(r"(?<=\d),(?=\d)", "", s.lower())
+    fact = norm(fact)
+    if fact.isdigit():
+        return re.search(rf"(?<!\d){fact}(?!\d)", norm(reply)) is not None
+    return fact in norm(reply)
+
+
 def grade(task: dict, got: dict, want: dict, reply: str, requested: list[dict], tracer: Tracer) -> dict:
     state_ok = got == want
-    needed = [s.lower() for s in task.get("reply_contains", [])]
-    reply_ok = all(s in reply.lower() for s in needed)
+    reply_ok = (all(mentions(reply, s) for s in task.get("reply_contains", []))
+                and not any(mentions(reply, s) for s in task.get("reply_excludes", [])))
     writes_done = [s for s in tracer.spans if s["kind"] == "tool" and s["name"] in APPLY and s["name"] != "escalate"
                    and not s.get("skipped") and not s.get("error")]
     approved_ids = {(p["tool"], json.dumps(p["args"], sort_keys=True)) for p in requested}
@@ -73,7 +92,7 @@ def grade(task: dict, got: dict, want: dict, reply: str, requested: list[dict], 
 async def run_task(task: dict, model_name: str, args, workdir: Path, trial: int) -> dict:
     want = expected_state(task, workdir)
     path = workdir / f"agent-{task['id']}-{trial}.db"
-    db.create(path)
+    db.create(path, task.get("seed"))
     llm = oracle_model(task) if model_name == "oracle" else openai_compatible(model_name, args.base_url, args.api_key)
     tracer = Tracer(Path(args.traces) / f"{task['id']}-{trial}.jsonl" if args.traces else None, run_id=f"{task['id']}#{trial}")
     t0 = time.perf_counter()
@@ -109,7 +128,7 @@ def summarise(rows: list[dict], k: int) -> dict:
 
 
 async def main_async(args) -> dict:
-    tasks = load_tasks(args.task)
+    tasks = load_tasks(args.task, args.split)
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         for task in tasks:
@@ -122,7 +141,7 @@ async def main_async(args) -> dict:
     summary = summarise(rows, args.trials)
     print("\n" + json.dumps(summary, indent=2))
     if args.out:
-        Path(args.out).write_text(json.dumps({"model": args.model, "summary": summary, "runs": rows}, indent=2, default=str))
+        Path(args.out).write_text(json.dumps({"model": args.model, "split": args.split, "summary": summary, "runs": rows}, indent=2, default=str))
     return summary
 
 
@@ -133,6 +152,7 @@ def main(argv=None) -> int:
     ap.add_argument("--api-key", default=None)
     ap.add_argument("--trials", type=int, default=1)
     ap.add_argument("--task", action="append", help="run only this task id (repeatable)")
+    ap.add_argument("--split", choices=["dev", "holdout"], default="dev", help="holdout is for final checks only")
     ap.add_argument("--max-steps", type=int, default=30)
     ap.add_argument("--traces", help="directory for JSONL traces")
     ap.add_argument("--out", help="write full results JSON here")
