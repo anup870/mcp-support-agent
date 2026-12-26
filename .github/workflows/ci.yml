@@ -19,3 +19,5 @@ jobs:
         run: python -m pytest -q
       - name: Eval harness self-check (oracle must score 100%)
         run: python -m evals.run --model oracle --trials 2 --min-pass 1.0
+      - name: Held-out set self-check
+        run: python -m evals.run --model oracle --split holdout --trials 2 --min-pass 1.0

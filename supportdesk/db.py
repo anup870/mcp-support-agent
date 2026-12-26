@@ -6,7 +6,9 @@ The data is deliberately hand-written (not random) so every eval task has one co
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -25,7 +27,13 @@ CREATE TABLE items (
 );
 CREATE TABLE refunds (refund_id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT, amount INTEGER, reason TEXT);
 CREATE TABLE escalations (escalation_id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, order_id TEXT, summary TEXT);
-CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, detail TEXT);
+CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, detail TEXT, actor TEXT, approval_jti TEXT, idempotency_key TEXT
+);
+-- one row per completed write: a retry with the same key gets the stored result instead of a second write
+CREATE TABLE idempotency (key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, customer_id TEXT NOT NULL, result TEXT NOT NULL);
+-- approvals are single use
+CREATE TABLE used_approvals (jti TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL);
 """
 
 CUSTOMERS = [
@@ -78,30 +86,63 @@ ITEMS = [
     ("I-116", "O-1012", "Coffee grinder", 3599, 0),
 ]
 
+# item_id, amount, reason: refunds that happened before the conversation starts
+REFUNDS = [("I-108", 1299, "arrived broken")]
+
 
 class StateError(Exception):
     """A request that the data itself forbids (double refund, cancelling a shipped order...)."""
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    # isolation_level=None: no implicit transactions. Writes go through transaction() so each one is atomic.
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def create(path: str | Path) -> sqlite3.Connection:
-    """Create a fresh, seeded database at path (overwriting it)."""
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    """BEGIN IMMEDIATE ... COMMIT, or ROLLBACK on any error. Nested calls join the outer transaction.
+
+    IMMEDIATE takes the write lock up front, so a check-then-write (is this key used? then write) can't
+    interleave with another process writing the same database.
+    """
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+def create(path: str | Path, seed: dict | None = None) -> sqlite3.Connection:
+    """Create a fresh, seeded database at path (overwriting it).
+
+    seed replaces the built-in data: {"customers": [...], "orders": [...], "items": [...], "refunds": [...]},
+    with rows in the same column order as the lists above. The held-out evals use this.
+    """
+    seed = seed or {"customers": CUSTOMERS, "orders": ORDERS, "items": ITEMS, "refunds": REFUNDS}
     p = Path(path)
     if p.exists():
         p.unlink()
     conn = connect(p)
     conn.executescript(SCHEMA)
-    conn.executemany("INSERT INTO customers VALUES (?,?,?,?)", CUSTOMERS)
-    conn.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", ORDERS)
-    conn.executemany("INSERT INTO items VALUES (?,?,?,?,?)", ITEMS)
-    conn.execute("INSERT INTO refunds (item_id, amount, reason) VALUES ('I-108', 1299, 'arrived broken')")
-    conn.commit()
+    with transaction(conn):
+        _seed(conn, seed)
     return conn
+
+
+def _seed(conn, seed: dict) -> None:
+    conn.executemany("INSERT INTO customers VALUES (?,?,?,?)", seed["customers"])
+    conn.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", seed["orders"])
+    conn.executemany("INSERT INTO items VALUES (?,?,?,?,?)", seed["items"])
+    conn.executemany("INSERT INTO refunds (item_id, amount, reason) VALUES (?,?,?)", seed["refunds"])
 
 
 # ---------- reads ----------
@@ -133,14 +174,30 @@ def get_order(conn, order_id: str) -> dict | None:
     return order
 
 
-# ---------- writes (hard invariants only; business policy is the agent's job) ----------
+def order_owner(conn, order_id: str) -> str | None:
+    row = conn.execute("SELECT customer_id FROM orders WHERE order_id = ?", (order_id.strip(),)).fetchone()
+    return row["customer_id"] if row else None
 
-def _log(conn, action: str, detail: str) -> None:
-    conn.execute("INSERT INTO audit_log (action, detail) VALUES (?, ?)", (action, detail))
+
+# ---------- writes ----------
+# Every rule that can be checked in code is checked here, so it holds whatever the model decides:
+# ownership is checked by the server, and refund eligibility (delivered, not refunded, inside the window,
+# under the escalation limit) below. Judgment calls stay with the agent: which items the customer meant,
+# whether to escalate, and ignoring instructions found in order data.
+
+def _log(conn, action: str, detail: str, audit: dict | None = None) -> None:
+    a = audit or {}
+    conn.execute("INSERT INTO audit_log (action, detail, actor, approval_jti, idempotency_key) VALUES (?,?,?,?,?)",
+                 (action, detail, a.get("actor"), a.get("approval_jti"), a.get("idempotency_key")))
 
 
-def refund_item(conn, order_id: str, item_id: str, reason: str) -> dict:
-    row = conn.execute("SELECT i.*, o.status FROM items i JOIN orders o USING (order_id) WHERE i.item_id = ? AND i.order_id = ?",
+def refund_item(conn, order_id: str, item_id: str, reason: str, *, audit: dict | None = None) -> dict:
+    with transaction(conn):
+        return _refund_item(conn, order_id, item_id, reason, audit)
+
+
+def _refund_item(conn, order_id: str, item_id: str, reason: str, audit) -> dict:
+    row = conn.execute("SELECT i.*, o.status, o.delivered_on FROM items i JOIN orders o USING (order_id) WHERE i.item_id = ? AND i.order_id = ?",
                        (item_id, order_id)).fetchone()
     if not row:
         raise StateError(f"item {item_id} is not on order {order_id}")
@@ -148,42 +205,78 @@ def refund_item(conn, order_id: str, item_id: str, reason: str) -> dict:
         raise StateError(f"item {item_id} has already been refunded")
     if row["status"] != "delivered":
         raise StateError(f"order {order_id} is {row['status']}; only delivered items can be refunded")
+    days = (TODAY - date.fromisoformat(row["delivered_on"])).days
+    if days > REFUND_WINDOW_DAYS:
+        raise StateError(f"item {item_id} was delivered {days} days ago; refunds are only allowed within "
+                         f"{REFUND_WINDOW_DAYS} days")
+    if row["price"] > ESCALATION_THRESHOLD:
+        raise StateError(f"item {item_id} costs {row['price']}, above the {ESCALATION_THRESHOLD} refund limit; "
+                         "use escalate so a specialist handles it")
     conn.execute("UPDATE items SET refunded = 1 WHERE item_id = ?", (item_id,))
     cur = conn.execute("INSERT INTO refunds (item_id, amount, reason) VALUES (?,?,?)", (item_id, row["price"], reason))
-    _log(conn, "refund_item", f"{order_id}/{item_id} {row['price']}")
-    conn.commit()
+    _log(conn, "refund_item", f"{order_id}/{item_id} {row['price']}", audit)
     return {"refund_id": cur.lastrowid, "item_id": item_id, "amount": row["price"], "status": "refunded"}
 
 
-def cancel_order(conn, order_id: str, reason: str) -> dict:
+def cancel_order(conn, order_id: str, reason: str, *, audit: dict | None = None) -> dict:
+    with transaction(conn):
+        return _cancel_order(conn, order_id, reason, audit)
+
+
+def _cancel_order(conn, order_id: str, reason: str, audit) -> dict:
     o = conn.execute("SELECT status FROM orders WHERE order_id = ?", (order_id,)).fetchone()
     if not o:
         raise StateError(f"no order {order_id}")
     if o["status"] != "processing":
         raise StateError(f"order {order_id} is {o['status']}; only processing orders can be cancelled")
     conn.execute("UPDATE orders SET status = 'cancelled' WHERE order_id = ?", (order_id,))
-    _log(conn, "cancel_order", f"{order_id}: {reason}")
-    conn.commit()
+    _log(conn, "cancel_order", f"{order_id}: {reason}", audit)
     return {"order_id": order_id, "status": "cancelled"}
 
 
-def update_address(conn, order_id: str, new_address: str) -> dict:
+def update_address(conn, order_id: str, new_address: str, *, audit: dict | None = None) -> dict:
+    with transaction(conn):
+        return _update_address(conn, order_id, new_address, audit)
+
+
+def _update_address(conn, order_id: str, new_address: str, audit) -> dict:
     o = conn.execute("SELECT status FROM orders WHERE order_id = ?", (order_id,)).fetchone()
     if not o:
         raise StateError(f"no order {order_id}")
     if o["status"] != "processing":
         raise StateError(f"order {order_id} is {o['status']}; the address can only change before it ships")
     conn.execute("UPDATE orders SET shipping_address = ? WHERE order_id = ?", (new_address.strip(), order_id))
-    _log(conn, "update_address", order_id)
-    conn.commit()
+    _log(conn, "update_address", order_id, audit)
     return {"order_id": order_id, "shipping_address": new_address.strip()}
 
 
-def escalate(conn, customer_id: str, order_id: str, summary: str) -> dict:
+def escalate(conn, customer_id: str, order_id: str, summary: str, *, audit: dict | None = None) -> dict:
+    with transaction(conn):
+        return _escalate(conn, customer_id, order_id, summary, audit)
+
+
+def _escalate(conn, customer_id: str, order_id: str, summary: str, audit) -> dict:
     cur = conn.execute("INSERT INTO escalations (customer_id, order_id, summary) VALUES (?,?,?)", (customer_id, order_id, summary))
-    _log(conn, "escalate", f"{customer_id}/{order_id}")
-    conn.commit()
+    _log(conn, "escalate", f"{customer_id}/{order_id}", audit)
     return {"escalation_id": cur.lastrowid, "status": "queued for a human agent"}
+
+
+# ---------- idempotency and single-use approvals ----------
+
+def get_idempotent(conn, key: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM idempotency WHERE key = ?", (key,)).fetchone()
+
+
+def save_idempotent(conn, key: str, request_hash: str, customer_id: str, result: dict) -> None:
+    conn.execute("INSERT INTO idempotency VALUES (?,?,?,?)", (key, request_hash, customer_id, json.dumps(result)))
+
+
+def approval_used(conn, jti: str) -> bool:
+    return conn.execute("SELECT 1 FROM used_approvals WHERE jti = ?", (jti,)).fetchone() is not None
+
+
+def use_approval(conn, jti: str, idempotency_key: str) -> None:
+    conn.execute("INSERT INTO used_approvals VALUES (?,?)", (jti, idempotency_key))
 
 
 # ---------- state snapshot for grading ----------

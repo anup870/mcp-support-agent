@@ -52,7 +52,7 @@ def test_openai_compatible_tool_calling(fake_server, tmp_path):
     p = tmp_path / "d.db"
     db.create(p)
     llm = openai_compatible("fake-model", fake_server, "x")
-    res = anyio.run(lambda: run_request(llm, "where is O-1004", p))
+    res = anyio.run(lambda: run_request(llm, "where is O-1004", p, customer_email="rahul.v@example.com"))
     assert res.reply == "Tracking: TRK-88213"
     first = FakeOpenAI.requests[0]
     assert {t["function"]["name"] for t in first["tools"]} >= {"refund_item", "get_order"}
