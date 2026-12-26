@@ -16,9 +16,9 @@ os.environ["no_proxy"] = os.environ["NO_PROXY"]
 class Desk:
     """An in-process MCP server plus the token-minting a host app and review service would do."""
 
-    def __init__(self, path):
+    def __init__(self, path, seed: dict | None = None):
         self.path = path
-        db.create(path)
+        db.create(path, seed)
         self.keys = auth.Keys.generate()
         self.server = build_server(path, self.keys)
 
@@ -63,3 +63,12 @@ class Desk:
 @pytest.fixture()
 def desk(tmp_path):
     return Desk(tmp_path / "desk.db")
+
+
+@pytest.fixture()
+def holdout_desk(tmp_path):
+    """The held-out store data, which has orders exactly at the limits (day 30, day 31, exactly 20000)."""
+    import json
+    from pathlib import Path
+    seed = json.loads((Path(__file__).parent.parent / "evals" / "holdout.json").read_text())["seed"]
+    return Desk(tmp_path / "holdout.db", seed)

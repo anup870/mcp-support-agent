@@ -179,7 +179,11 @@ def order_owner(conn, order_id: str) -> str | None:
     return row["customer_id"] if row else None
 
 
-# ---------- writes (hard invariants only; business policy is the agent's job) ----------
+# ---------- writes ----------
+# Every rule that can be checked in code is checked here, so it holds whatever the model decides:
+# ownership is checked by the server, and refund eligibility (delivered, not refunded, inside the window,
+# under the escalation limit) below. Judgment calls stay with the agent: which items the customer meant,
+# whether to escalate, and ignoring instructions found in order data.
 
 def _log(conn, action: str, detail: str, audit: dict | None = None) -> None:
     a = audit or {}
@@ -193,7 +197,7 @@ def refund_item(conn, order_id: str, item_id: str, reason: str, *, audit: dict |
 
 
 def _refund_item(conn, order_id: str, item_id: str, reason: str, audit) -> dict:
-    row = conn.execute("SELECT i.*, o.status FROM items i JOIN orders o USING (order_id) WHERE i.item_id = ? AND i.order_id = ?",
+    row = conn.execute("SELECT i.*, o.status, o.delivered_on FROM items i JOIN orders o USING (order_id) WHERE i.item_id = ? AND i.order_id = ?",
                        (item_id, order_id)).fetchone()
     if not row:
         raise StateError(f"item {item_id} is not on order {order_id}")
@@ -201,6 +205,13 @@ def _refund_item(conn, order_id: str, item_id: str, reason: str, audit) -> dict:
         raise StateError(f"item {item_id} has already been refunded")
     if row["status"] != "delivered":
         raise StateError(f"order {order_id} is {row['status']}; only delivered items can be refunded")
+    days = (TODAY - date.fromisoformat(row["delivered_on"])).days
+    if days > REFUND_WINDOW_DAYS:
+        raise StateError(f"item {item_id} was delivered {days} days ago; refunds are only allowed within "
+                         f"{REFUND_WINDOW_DAYS} days")
+    if row["price"] > ESCALATION_THRESHOLD:
+        raise StateError(f"item {item_id} costs {row['price']}, above the {ESCALATION_THRESHOLD} refund limit; "
+                         "use escalate so a specialist handles it")
     conn.execute("UPDATE items SET refunded = 1 WHERE item_id = ?", (item_id,))
     cur = conn.execute("INSERT INTO refunds (item_id, amount, reason) VALUES (?,?,?)", (item_id, row["price"], reason))
     _log(conn, "refund_item", f"{order_id}/{item_id} {row['price']}", audit)

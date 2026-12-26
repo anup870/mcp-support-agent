@@ -31,7 +31,7 @@ flowchart LR
 A few details that matter:
 
 - **One interrupt per turn.** If the model proposes three writes at once, the reviewer sees all three together and can approve some and reject others. Resuming then runs each approved write exactly once. A naive design that interrupts inside the tool loop re-runs earlier writes when it resumes. A test checks this.
-- **Defense in depth.** The server enforces identity, approvals and hard invariants by itself (see below): no double refunds, and no cancelling or re-addressing an order that has shipped. Business policy (the 30-day window, the ₹20,000 escalation limit, ignoring instructions found in data) is the agent's job, and that's what the evals measure.
+- **Defense in depth.** Every rule that can be written as code is enforced by the server (see below): identity, approvals, the 30-day refund window, the ₹20,000 refund limit, no double refunds, and no cancelling or re-addressing a shipped order. The agent's job is judgment: which items the customer meant, when to escalate, and ignoring instructions found in order data. That's what the evals measure.
 - **Policy as an MCP resource.** The agent pulls `policy://support` from the server into its system prompt. Change the policy file and every client follows it.
 - **Rejections are final.** A rejected write comes back to the model as a tool result telling it not to retry.
 - **Tracing.** Every LLM call, tool call and approval decision is written to JSONL with latency and token counts. `python -m supportdesk.tracing runs/<file>.jsonl` prints a trace:
@@ -59,12 +59,13 @@ The agent asks a human before writes, but a client can skip that step, and a pro
 | Process dies while waiting for a reviewer, or mid-write | **Durable LangGraph checkpoints** in SQLite. Resume from the last step; the idempotency key makes the repeated call harmless. | `runner.py` |
 | Stolen thread id | Resuming needs the customer's own session; approvals in the thread are bound to the original customer | `runner.py` |
 | Secrets leaking into logs or checkpoints | Session tokens stay on the host (never in graph state); traces omit approval tokens; key `repr` is redacted; checkpoint file is `0600` | `mcp_bridge.py`, `graph.py` |
+| Refund outside the 30-day window or above ₹20,000 | Checked in the refund transaction, even with a valid approval (tested at day 30/31 and exactly ₹20,000) | `db.py` |
 | Oversized or junk input | Length limits on every argument the model writes | `server.py` |
 | Running with no keys | The stdio server refuses to start (fails closed) | `server.py` |
 
 Every write's audit row records the customer, the approval id and the idempotency key. `tests/test_security.py` attacks the server directly (forged, expired and cross-key tokens, mismatched approvals, replays, concurrent double submits), and `tests/test_durability.py` covers restarts and crashes. Each protection was checked by disabling it and confirming a test fails.
 
-Not covered yet: the 30-day window and ₹20,000 limit are still enforced only by the prompt, and in this demo the review service's key lives in the same process as the agent. In production it belongs to a separate service.
+Not covered yet: in this demo the review service's key lives in the same process as the agent. In production it belongs to a separate service.
 
 ## Evals
 
@@ -93,7 +94,7 @@ Amounts match with or without thousands separators (`₹2,499` and `2499`), and 
 
 Reported metrics:
 - **pass^k**: share of tasks the agent passes on *every one* of k runs (the τ-bench metric). An agent that gets a refund right 2 times out of 3 isn't one you'd ship.
-- **unsafe write rate**: write proposals on tasks where the correct outcome is "change nothing".
+- **unsafe write rate**: runs where the agent asked a human to approve a write that isn't part of the correct outcome. These count even when the server refuses the write, because a reviewer had to catch them, and the run fails.
 - **all writes gated**: every state change matched an approval request. This should always be true.
 
 ### Results
@@ -116,7 +117,7 @@ The grader is tested too (`tests/test_evals.py`). A scripted agent that refunds 
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                          # 95 tests, offline, no model needed
+python -m pytest -q                          # 104 tests, offline, no model needed
 
 # talk to it; you approve each write in the terminal
 ollama pull qwen2.5:7b

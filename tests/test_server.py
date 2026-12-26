@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 import anyio
+import pytest
 from mcp import Client, StdioServerParameters
 
 from supportdesk import auth, db
@@ -47,6 +48,27 @@ def test_refund_updates_state(desk):
     r = desk.write("refund_item", REFUND, as_="C1")
     assert not r.is_error
     assert "I-101" in desk.snapshot()["refunded_items"]
+
+
+@pytest.mark.parametrize("as_, order, item, ok, why", [
+    ("C7", "O-2001", "I-201", True, ""),                     # delivered 30 days ago: last day of the window
+    ("C7", "O-2002", "I-203", False, "within 30 days"),      # 31 days
+    ("C8", "O-2004", "I-205", True, ""),                     # costs exactly 20000
+    ("C8", "O-2005", "I-207", False, "use escalate"),        # 64999
+])
+def test_refund_window_and_limit_are_enforced_at_the_edges(holdout_desk, as_, order, item, ok, why):
+    r = holdout_desk.write("refund_item", {"order_id": order, "item_id": item, "reason": "x"}, as_=as_)
+    assert r.is_error is not ok
+    assert (item in holdout_desk.snapshot()["refunded_items"]) is ok
+    if not ok:
+        assert why in r.content[0].text
+        assert holdout_desk.rows("SELECT * FROM used_approvals") == []  # a refused refund doesn't spend the approval
+
+
+@pytest.mark.parametrize("as_, order, item", [("C1", "O-1002", "I-103"), ("C6", "O-1011", "I-115"), ("C3", "O-1005", "I-107")])
+def test_out_of_policy_refunds_are_refused_even_when_approved(desk, as_, order, item):
+    assert desk.write("refund_item", {"order_id": order, "item_id": item, "reason": "x"}, as_=as_).is_error
+    assert desk.snapshot()["refunded_items"] == ["I-108"]
 
 
 def test_days_since_delivery_uses_pinned_date(desk):
