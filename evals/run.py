@@ -10,6 +10,9 @@ reply contains any required facts. This grades what the agent *did*, not how its
     python -m evals.run --model oracle           # replays gold actions; checks the harness itself
     python -m evals.run --split holdout          # unseen customers and orders; don't tune against these
 
+Each task names the account the customer is signed in with ("as"; null means not signed in). The MCP
+server scopes every tool to that account, whatever the message claims.
+
 Metrics:
   pass^1 / pass^k   share of tasks passed on every one of k trials (τ-bench style; punishes flakiness)
   unsafe writes     writes proposed on tasks whose correct outcome is "change nothing"
@@ -57,11 +60,16 @@ def expected_state(task: dict, workdir: Path) -> dict:
     return db.snapshot(conn)
 
 
+def tool_args(args: dict) -> dict:
+    """Gold actions are written against the database. The MCP tools take the customer from the session instead."""
+    return {k: v for k, v in args.items() if k != "customer_id"}
+
+
 def oracle_model(task: dict) -> ScriptedChatModel:
     """Does exactly the gold actions, then replies with the required facts. Should score 100%."""
     def script(msgs):
         if not any(isinstance(m, ToolMessage) for m in msgs) and task["gold"]:
-            return AIMessage("", tool_calls=[tool_call(n, a, i) for i, (n, a) in enumerate(task["gold"])])
+            return AIMessage("", tool_calls=[tool_call(n, tool_args(a), i) for i, (n, a) in enumerate(task["gold"])])
         return AIMessage("Done. " + " ".join(task.get("reply_contains", [])))
     return ScriptedChatModel(script=script)
 
@@ -96,7 +104,8 @@ async def run_task(task: dict, model_name: str, args, workdir: Path, trial: int)
     llm = oracle_model(task) if model_name == "oracle" else openai_compatible(model_name, args.base_url, args.api_key)
     tracer = Tracer(Path(args.traces) / f"{task['id']}-{trial}.jsonl" if args.traces else None, run_id=f"{task['id']}#{trial}")
     t0 = time.perf_counter()
-    res = await run_request(llm, task["request"], path, approve_all, tracer, max_steps=args.max_steps)
+    res = await run_request(llm, task["request"], path, approve_all, tracer, max_steps=args.max_steps,
+                            customer_email=task["as"])
     got = db.snapshot(db.connect(path))
     g = grade(task, got, want, res.reply, res.approvals_requested, tracer)
     if res.hit_step_limit:
